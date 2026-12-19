@@ -860,6 +860,11 @@ exclude_misc = sb.checkbox("우선주·스팩 제외", value=True)
 workers = sb.slider("동시 조회 수", 2, 12, 6, help="조회 실패가 많으면 낮추세요.")
 sb.caption("체급 — KOSPI: 라지 1조↑ · 미들 3천억↑ · 스몰 3천억↓ / KOSDAQ: 라지 5천억↑ · 미들 1.5천억↑ · 스몰 1.5천억↓")
 sb.caption("당일 받은 일봉·수급은 캐시되어, 같은 날 스타일·체급·수급 방식을 바꾸면 바로 다시 채점됩니다.")
+sb.divider()
+with sb.expander("🤖 Gemini AI 분석 설정"):
+    st.text_input("Gemini API 키", type="password", key="gemini_key_input",
+                  help="Secrets(GEMINI_API_KEY)에 넣어 두면 입력하지 않아도 됩니다. 여기 입력한 키는 이 화면을 닫으면 사라져요.")
+    st.caption("키 발급: aistudio.google.com → Get API key")
 
 ctx = {"market_mode": market_mode, "growth": growth, "stock_type": stock_type, "i_auto": i_auto, "inst": inst}
 status = st.empty()
@@ -994,6 +999,8 @@ def detail_body(row, f):
         c_.markdown(f"<div class='kpi'><div class='l'>{lab}</div><div class='v {'dn' if neg else ''}' "
                     f"style='font-size:1.05rem'>{val}</div></div>", unsafe_allow_html=True)
 
+    ai_section(row, f)
+
     st.markdown("#### 최근 120거래일 일봉 및 이동평균선")
     t = st.columns([2, 2, 2, 4])
     show_log = t[0].toggle("LOG", value=False, key=f"log_{code}")
@@ -1052,6 +1059,144 @@ def detail_body(row, f):
     else:
         which = seg("기간", ["연간", "분기"], "연간", f"fin_{code}", label_visibility="collapsed")
         show_df((ann if which == "연간" else qtr).fillna("-"))
+
+
+# ───────────────────────── Gemini AI 분석 ─────────────────────────
+GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+
+
+def gemini_key():
+    k = (st.session_state.get("gemini_key_input") or "").strip()
+    if k:
+        return k
+    try:
+        k = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        k = ""
+    import os
+    return (k or os.environ.get("GEMINI_API_KEY", "")).strip()
+
+
+def gemini_models():
+    try:
+        m = st.secrets.get("GEMINI_MODEL", "")
+    except Exception:
+        m = ""
+    return ([m] if m else []) + GEMINI_MODELS
+
+
+def call_gemini(prompt):
+    """반환: (본문, 사용 모델) — 실패 시 예외."""
+    key = gemini_key()
+    if not key:
+        raise RuntimeError("Gemini API 키가 없습니다. 왼쪽 'Gemini AI 분석 설정'에 키를 넣거나 Secrets에 GEMINI_API_KEY를 등록하세요.")
+    body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 4096}}
+    last = ""
+    for model in gemini_models():
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        r = requests.post(url, params={"key": key}, json=body, timeout=60)
+        if r.status_code == 404:                      # 모델 이름이 없으면 다음 후보
+            last = f"{model}: 모델 없음"
+            continue
+        if r.status_code != 200:
+            msg = ""
+            try:
+                msg = r.json().get("error", {}).get("message", "")
+            except Exception:
+                msg = r.text[:200]
+            hint = {400: "요청 형식 또는 키 확인", 403: "키가 잘못됐거나 권한 없음",
+                    429: "무료 사용 한도 초과 — 잠시 후 다시 시도"}.get(r.status_code, "")
+            raise RuntimeError(f"Gemini 오류 {r.status_code} {hint}: {msg[:200]}")
+        data = r.json()
+        parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts).strip()
+        if text:
+            return text, model
+        last = f"{model}: 빈 응답 ({(data.get('candidates') or [{}])[0].get('finishReason', '')})"
+    raise RuntimeError(f"사용 가능한 Gemini 모델을 찾지 못했습니다 ({last}). Secrets에 GEMINI_MODEL을 지정해 보세요.")
+
+
+def build_prompt(row, f, p, fl, ann, qtr):
+    def t(df):
+        return df.to_string() if df is not None else "(없음)"
+    flow_txt = (f"5일 외국인 {fl['f5']:+,.0f}주 · 기관 {fl['i5']:+,.0f}주 / 20일 외국인 {fl['f20']:+,.0f}주 · "
+                f"기관 {fl['i20']:+,.0f}주 · 외국인 보유비중 {fmt_num(fl['ratio'], 1, '%')}") if fl else "(수급 데이터 없음)"
+    return f"""당신은 한국 주식 데이터를 객관적으로 정리하는 애널리스트입니다.
+아래 데이터만 근거로 '{row['종목명']}({row['코드']})'의 상세 분석을 한국어 마크다운으로 작성하세요.
+
+규칙
+- 매수·매도·목표가 추천은 절대 하지 말고 사실과 해석만 쓰세요.
+- 숫자는 아래 데이터에 있는 값만 쓰고, 없는 값은 지어내지 말고 '데이터 없음'이라고 쓰세요.
+- 각 섹션은 3~5개의 짧은 글머리표로, 전체 1,000자 안팎으로 쓰세요.
+
+섹션 (이 순서, 제목 그대로)
+### 1. 핵심 요약
+### 2. CAN SLIM 해석
+### 3. SWOT 분석
+### 4. 재무 해설
+### 5. 기술적 분석
+
+[기본 정보]
+시장·체급: {row['시장·체급']} / 업종: {row['업종']} ({row['세부업종']})
+현재가 {row['현재가']:,.0f}원 ({row['등락률']:+.2f}%) · 시가총액 {row['시총(억)']:,.0f}억원
+
+[CAN SLIM 채점 — {'성장주' if ctx['growth'] else '정통 실적주'} 모드]
+등급 {row['등급']} · 총점 {row['총점']}/100 · 타점 진단: {row['타점 진단']}
+C {row['C']}/20 ({row['C내용']}) · A {row['A']}/20 ({row['A내용']}) · N {row['N']}/15 ({row['N내용']})
+S {row['S']}/15 ({row['S내용']}) · L {row['L']}/20 (시장 대비 RS {row['RS(%p)']:+.1f}%p) · M {row['M']}/10 ({row['시장']} 지수)
+I(외국인·기관) {row['I'] if nz(row['I']) else '-'} ({row['I내용']})
+
+[밸류에이션·수익성 (TradingView)]
+PER {fmt_num(f['PER'], 2)} · PBR {fmt_num(f['PBR'], 2)} · PSR {fmt_num(f['psr'], 2)} · EV/EBITDA {fmt_num(f['ev_ebitda'], 1)}
+ROE(TTM) {fmt_num(f['roe_ttm'], 1, '%')} · 영업이익률 {fmt_num(f['opm_q'], 1, '%')} (전년 FY {fmt_num(f['opm_y'], 1, '%')})
+순이익률 {fmt_num(f['net_margin'], 1, '%')} · 부채비율 {fmt_num(f['debt_eq'], 1, '%')}
+분기 매출 YoY {fmt_num(f['rev_q_yoy'], 1, '%')} · 연매출 YoY {fmt_num(f['rev_y_yoy'], 1, '%')} · 연 EPS YoY {fmt_num(f['eps_y_yoy'], 1, '%')}
+
+[기술적 지표]
+20일선 {fmt_num(p['sma20'])} · 50일선 {fmt_num(p['sma50'])} · 150일선 {fmt_num(p['sma150'])} · 200일선 {fmt_num(p['sma200'])}
+52주 고점 {fmt_num(p['high252'])} (현재 {row['52주고점대비']:.1f}%) · 52주 저점 {fmt_num(p['low252'])}
+50선 이격 {row['50선 이격(%)']:+.1f}% · 50일 평균 대비 거래량 {row['거래량비']:.0f}%
+VCP 응축 {'충족' if row['VCP'] else '미충족'} · 장기 정배열 {'충족' if row['정배열'] else '미충족'}
+유통회전 {row['유통회전']} (30일 평균 {fmt_num(row['회전30'], 2, '%')})
+
+[수급 (네이버)]
+{flow_txt}
+
+[네이버 기업실적분석 — 연간 (억원·%·원)]
+{t(ann)}
+
+[네이버 기업실적분석 — 분기]
+{t(qtr)}
+"""
+
+
+def ai_section(row, f):
+    code = row["코드"]
+    store = st.session_state.setdefault("ai_store", {})
+    with st.container(border=True):
+        h1, h2 = st.columns([8, 2])
+        h1.markdown("#### Gemini 자동 종목 상세 분석")
+        h1.caption("객관적 팩트 기반 · 매매 추천 배제 · 아래 데이터만 근거로 작성")
+        done = code in store
+        go_ = h2.button("🔄 재분석" if done else "🤖 분석 실행", key=f"ai_{code}", use_container_width=True)
+        if go_:
+            with st.spinner(f"{row['종목명']}({code}) 핵심 모멘텀 · CAN SLIM · SWOT · 재무 · 기술적 구조 분석 중..."):
+                try:
+                    ann, qtr = fetch_financials(code)
+                    prompt = build_prompt(row, f, st.session_state["cs_px"].get(code, {}),
+                                          st.session_state["cs_flows"].get(code), ann, qtr)
+                    text, model = call_gemini(prompt)
+                    store[code] = (text, model, dt.datetime.now().strftime("%H:%M"))
+                except Exception as e:
+                    st.error(str(e))
+        if code in store:
+            text, model, at = store[code]
+            st.caption(f"{model} · {at} KST")
+            st.markdown(text)
+        elif not go_:
+            st.caption("버튼을 누르면 5~15초 뒤 분석 결과가 나옵니다." if gemini_key()
+                       else "Gemini API 키를 먼저 설정해 주세요 (왼쪽 'Gemini AI 분석 설정' 또는 Secrets).")
 
 
 if hasattr(st, "dialog"):
