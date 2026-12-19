@@ -920,7 +920,7 @@ def price_chart(code, show_log, show_hl, show_std):
         st.info("일봉을 불러오지 못했습니다.")
         return
     c = df["Close"]
-    mas = {n: c.rolling(n).mean() for n in (20, 50, 150, 200)}
+    mas = {n: c.rolling(n).mean() for n in (5, 20, 50, 150, 200)}
     v = df.tail(120)
     last = v.iloc[-1]
     prev = df["Close"].iloc[-2] if len(df) > 1 else last["Close"]
@@ -947,8 +947,14 @@ def price_chart(code, show_log, show_hl, show_std):
                                  increasing_line_color="#16a34a", decreasing_line_color="#dc2626",
                                  increasing_fillcolor="#16a34a", decreasing_fillcolor="#dc2626",
                                  name="일봉", showlegend=False), row=1, col=1)
-    for n, colr in ((20, "#3b82f6"), (50, "#a855f7"), (150, "#f59e0b"), (200, "#374151")):
-        fig.add_trace(go.Scatter(x=x, y=mas[n].tail(120), mode="lines", line=dict(width=1.4, color=colr),
+    try:                                               # 화면 테마에 맞춰 5일선 색 (어두운 화면: 흰색 / 밝은 화면: 검정)
+        dark = st.context.theme.type == "dark"
+    except Exception:
+        dark = True
+    c5 = "#ffffff" if dark else "#111111"
+    for n, colr, wdt in ((5, c5, 1.8), (20, "#3b82f6", 1.4), (50, "#a855f7", 1.4), (150, "#f59e0b", 1.4),
+                         (200, "#9ca3af", 1.4)):
+        fig.add_trace(go.Scatter(x=x, y=mas[n].tail(120), mode="lines", line=dict(width=wdt, color=colr),
                                  name=f"{n}일"), row=1, col=1)
     if show_hl:
         fig.add_trace(go.Scatter(x=[x[i] for i in hi_idx], y=[v["High"].iloc[i] for i in hi_idx], mode="text",
@@ -1001,7 +1007,7 @@ def detail_body(row, f):
 
     ai_section(row, f)
 
-    st.markdown("#### 최근 120거래일 일봉 및 이동평균선")
+    st.markdown("#### 최근 120거래일 일봉 및 이동평균선 (5·20·50·150·200일)")
     t = st.columns([2, 2, 2, 4])
     show_log = t[0].toggle("LOG", value=False, key=f"log_{code}")
     show_hl = t[1].toggle("피봇 H/L", value=True, key=f"hl_{code}")
@@ -1117,25 +1123,73 @@ def call_gemini(prompt):
     raise RuntimeError(f"사용 가능한 Gemini 모델을 찾지 못했습니다 ({last}). Secrets에 GEMINI_MODEL을 지정해 보세요.")
 
 
-def build_prompt(row, f, p, fl, ann, qtr):
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_news(code: str, n: int = 6):
+    """네이버 종목 뉴스 제목·링크 (모바일 JSON → PC 페이지 순으로 시도)."""
+    out = []
+    try:
+        r = requests.get(f"https://m.stock.naver.com/api/news/stock/{code}", params={"pageSize": n, "page": 1},
+                         headers={**HEADERS, "Referer": f"https://m.stock.naver.com/domestic/stock/{code}/news"},
+                         timeout=TIMEOUT)
+        r.raise_for_status()
+
+        def walk(o):
+            if isinstance(o, dict):
+                if o.get("title") and (o.get("articleId") or o.get("aid")):
+                    oid, aid = o.get("officeId") or o.get("oid"), o.get("articleId") or o.get("aid")
+                    out.append({"title": re.sub(r"<[^>]+>|&[a-z]+;", "", str(o["title"])).strip(),
+                                "url": f"https://n.news.naver.com/mnews/article/{oid}/{aid}"})
+                for v in o.values():
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+        walk(r.json())
+    except Exception:
+        pass
+    if not out:
+        try:
+            r = requests.get("https://finance.naver.com/item/news_news.naver", params={"code": code, "page": 1},
+                             headers={**HEADERS, "Referer": f"https://finance.naver.com/item/news.naver?code={code}"},
+                             timeout=TIMEOUT)
+            html = _decode(r)
+            for href, title in re.findall(r'<a href="([^"]*article[^"]*)"[^>]*class="tit"[^>]*>(.*?)</a>', html, flags=re.S):
+                url = href if href.startswith("http") else "https://finance.naver.com" + href
+                out.append({"title": re.sub(r"<[^>]+>", "", title).strip(), "url": url.replace("&amp;", "&")})
+        except Exception:
+            pass
+    seen, uniq = set(), []
+    for it in out:
+        if it["title"] and it["title"] not in seen:
+            seen.add(it["title"])
+            uniq.append(it)
+    return uniq[:n]
+
+
+def build_prompt(row, f, p, fl, ann, qtr, alt=None, news=None):
     def t(df):
         return df.to_string() if df is not None else "(없음)"
     flow_txt = (f"5일 외국인 {fl['f5']:+,.0f}주 · 기관 {fl['i5']:+,.0f}주 / 20일 외국인 {fl['f20']:+,.0f}주 · "
                 f"기관 {fl['i20']:+,.0f}주 · 외국인 보유비중 {fmt_num(fl['ratio'], 1, '%')}") if fl else "(수급 데이터 없음)"
+    alt_txt = (f"{'정통 실적주' if ctx['growth'] else '성장주'} 모드 기준 총점 {alt['총점']}/100 ({alt['등급']}등급, "
+               f"C {alt['C']} · A {alt['A']} · N {alt['N']} · S {alt['S']} · L {alt['L']})") if alt else "(없음)"
+    news_txt = "\n".join(f"- {n_['title']}" for n_ in (news or [])) or "(뉴스 없음)"
     return f"""당신은 한국 주식 데이터를 객관적으로 정리하는 애널리스트입니다.
-아래 데이터만 근거로 '{row['종목명']}({row['코드']})'의 상세 분석을 한국어 마크다운으로 작성하세요.
+아래 데이터를 근거로 '{row['종목명']}({row['코드']})'의 상세 분석을 한국어 마크다운으로 작성하세요.
 
 규칙
-- 매수·매도·목표가 추천은 절대 하지 말고 사실과 해석만 쓰세요.
+- 매수·매도·목표가 추천은 절대 하지 말고 사실과 해석만 쓰세요. 문장은 '~임', '~됨'처럼 간결한 개조식으로 쓰세요.
 - 숫자는 아래 데이터에 있는 값만 쓰고, 없는 값은 지어내지 말고 '데이터 없음'이라고 쓰세요.
-- 각 섹션은 3~5개의 짧은 글머리표로, 전체 1,000자 안팎으로 쓰세요.
+- 기업 개요(주력 사업)는 널리 알려진 내용만 한두 줄로 쓰고, 확실하지 않으면 생략하세요.
+- 뉴스는 제목에 나온 사실만 인용하세요.
+- 각 섹션은 3~6개의 글머리표로, 전체 1,200자 안팎으로 쓰세요.
 
 섹션 (이 순서, 제목 그대로)
-### 1. 핵심 요약
-### 2. CAN SLIM 해석
-### 3. SWOT 분석
-### 4. 재무 해설
-### 5. 기술적 분석
+### 1. 핵심 모멘텀 및 기업개요
+### 2. CAN SLIM 요약 (두 모드 점수 비교 포함)
+### 3. SWOT 분석 (강점(S)·약점(W)·기회(O)·위협(T) 각 한 줄)
+### 4. 간략 재무분석 및 해설 (외형·이익 추이, 수익성, 재무 안정성)
+### 5. 간략 기술적 분석 (이동평균선 위치, VCP·거래량, 수급, 관찰 구간)
 
 [기본 정보]
 시장·체급: {row['시장·체급']} / 업종: {row['업종']} ({row['세부업종']})
@@ -1163,6 +1217,12 @@ VCP 응축 {'충족' if row['VCP'] else '미충족'} · 장기 정배열 {'충�
 [수급 (네이버)]
 {flow_txt}
 
+[다른 모드 점수 (듀얼 비교)]
+{alt_txt}
+
+[최근 뉴스 제목 (네이버)]
+{news_txt}
+
 [네이버 기업실적분석 — 연간 (억원·%·원)]
 {t(ann)}
 
@@ -1171,32 +1231,70 @@ VCP 응축 {'충족' if row['VCP'] else '미충족'} · 장기 정배열 {'충�
 """
 
 
+def run_ai(row, f):
+    code = row["코드"]
+    t0 = dt.datetime.now()
+    ann, qtr = fetch_financials(code)
+    news = fetch_news(code)
+    p = st.session_state["cs_px"].get(code, {})
+    alt = None
+    try:
+        idx = ctx["kd"] if row["시장"] == "KOSDAQ" else ctx["kp"]
+        inst = int(row["I"]) if nz(row["I"]) else 0
+        alt = score_row(p, f, idx, not ctx["growth"], ctx["stock_type"], inst)
+    except Exception:
+        pass
+    prompt = build_prompt(row, f, p, st.session_state["cs_flows"].get(code), ann, qtr, alt, news)
+    text, model = call_gemini(prompt)
+    secs = (dt.datetime.now() - t0).total_seconds()
+    st.session_state.setdefault("ai_store", {})[code] = {
+        "text": text, "model": model, "at": dt.datetime.now().strftime("%H:%M"), "secs": secs, "news": news}
+
+
 def ai_section(row, f):
     code = row["코드"]
     store = st.session_state.setdefault("ai_store", {})
+    has_key = bool(gemini_key())
     with st.container(border=True):
-        h1, h2 = st.columns([8, 2])
+        h1, h2, h3 = st.columns([7, 1.5, 1.5])
         h1.markdown("#### Gemini 자동 종목 상세 분석")
-        h1.caption("객관적 팩트 기반 · 매매 추천 배제 · 아래 데이터만 근거로 작성")
-        done = code in store
-        go_ = h2.button("🔄 재분석" if done else "🤖 분석 실행", key=f"ai_{code}", use_container_width=True)
-        if go_:
-            with st.spinner(f"{row['종목명']}({code}) 핵심 모멘텀 · CAN SLIM · SWOT · 재무 · 기술적 구조 분석 중..."):
+        info = store.get(code)
+        cap = h1.empty()
+
+        def show_cap(i):
+            cap.caption("객관적 팩트 기반 · 매매 추천 배제" +
+                        (f" · {i['at']} KST · {i['secs']:.1f}초 · {i['model']}" if i else ""))
+        show_cap(info)
+        again = h3.button("🔄 재분석", key=f"ai_re_{code}", use_container_width=True, disabled=not has_key)
+        copy_box = h2.toggle("복사", key=f"ai_cp_{code}", disabled=info is None)
+
+        if not has_key:
+            st.info("Gemini API 키를 설정하면 종목을 열 때마다 자동으로 분석합니다. "
+                    "(왼쪽 'Gemini AI 분석 설정' 또는 Secrets의 GEMINI_API_KEY)")
+            return
+        if again or info is None:                     # 처음 열 때 자동 실행
+            with st.spinner(f"{row['종목명']}({code}) 핵심 모멘텀 · CAN SLIM · SWOT · 네이버 재무분석 · "
+                            "기술적 구조 실시간 분석 중..."):
                 try:
-                    ann, qtr = fetch_financials(code)
-                    prompt = build_prompt(row, f, st.session_state["cs_px"].get(code, {}),
-                                          st.session_state["cs_flows"].get(code), ann, qtr)
-                    text, model = call_gemini(prompt)
-                    store[code] = (text, model, dt.datetime.now().strftime("%H:%M"))
+                    run_ai(row, f)
                 except Exception as e:
                     st.error(str(e))
-        if code in store:
-            text, model, at = store[code]
-            st.caption(f"{model} · {at} KST")
-            st.markdown(text)
-        elif not go_:
-            st.caption("버튼을 누르면 5~15초 뒤 분석 결과가 나옵니다." if gemini_key()
-                       else "Gemini API 키를 먼저 설정해 주세요 (왼쪽 'Gemini AI 분석 설정' 또는 Secrets).")
+                    return
+            info = store.get(code)
+            show_cap(info)
+        if not info:
+            return
+        if copy_box:
+            st.code(info["text"], language="markdown")
+            st.caption("오른쪽 위 복사 아이콘을 누르면 전체가 복사됩니다.")
+        else:
+            st.markdown(info["text"])
+        if info.get("news"):
+            st.markdown("**참고 뉴스 (네이버 금융)**")
+            cols = st.columns(2)
+            for i, n_ in enumerate(info["news"]):
+                t_ = n_["title"] if len(n_["title"]) <= 38 else n_["title"][:38] + "…"
+                cols[i % 2].markdown(f"[{t_} ↗]({n_['url']})")
 
 
 if hasattr(st, "dialog"):
