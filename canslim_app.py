@@ -1068,7 +1068,7 @@ def detail_body(row, f):
 
 
 # ───────────────────────── Gemini AI 분석 ─────────────────────────
-GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+GEMINI_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-flash-lite-latest", "gemini-2.0-flash"]
 
 
 def gemini_key():
@@ -1092,35 +1092,53 @@ def gemini_models():
 
 
 def call_gemini(prompt):
-    """반환: (본문, 사용 모델) — 실패 시 예외."""
+    """반환: (본문, 사용 모델) — 실패 시 예외.
+    느린 '생각(thinking)' 단계를 줄이고, 시간 초과·모델 없음이면 다음 모델로 자동 재시도."""
     key = gemini_key()
     if not key:
         raise RuntimeError("Gemini API 키가 없습니다. 왼쪽 'Gemini AI 분석 설정'에 키를 넣거나 Secrets에 GEMINI_API_KEY를 등록하세요.")
-    body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 4096}}
-    last = ""
+    base_cfg = {"temperature": 0.3, "maxOutputTokens": 3000}
+    errors = []
     for model in gemini_models():
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        r = requests.post(url, params={"key": key}, json=body, timeout=60)
-        if r.status_code == 404:                      # 모델 이름이 없으면 다음 후보
-            last = f"{model}: 모델 없음"
-            continue
-        if r.status_code != 200:
-            msg = ""
+        cfgs = [dict(base_cfg, thinkingConfig={"thinkingBudget": 0}),      # 생각 단계 끄기 (빠름)
+                dict(base_cfg, thinkingConfig={"thinkingBudget": 512}),    # 끌 수 없는 모델은 최소로
+                base_cfg]                                                  # 설정 자체를 모르는 모델
+        for cfg in cfgs:
+            body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": cfg}
             try:
-                msg = r.json().get("error", {}).get("message", "")
-            except Exception:
-                msg = r.text[:200]
-            hint = {400: "요청 형식 또는 키 확인", 403: "키가 잘못됐거나 권한 없음",
-                    429: "무료 사용 한도 초과 — 잠시 후 다시 시도"}.get(r.status_code, "")
-            raise RuntimeError(f"Gemini 오류 {r.status_code} {hint}: {msg[:200]}")
-        data = r.json()
-        parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in parts).strip()
-        if text:
-            return text, model
-        last = f"{model}: 빈 응답 ({(data.get('candidates') or [{}])[0].get('finishReason', '')})"
-    raise RuntimeError(f"사용 가능한 Gemini 모델을 찾지 못했습니다 ({last}). Secrets에 GEMINI_MODEL을 지정해 보세요.")
+                r = requests.post(url, params={"key": key}, json=body, timeout=(10, 120))
+            except requests.Timeout:
+                errors.append(f"{model}: 응답 시간 초과")
+                break                                  # 다음 모델로
+            except requests.RequestException as e:
+                errors.append(f"{model}: 접속 실패 ({type(e).__name__})")
+                break
+            if r.status_code == 404:
+                errors.append(f"{model}: 모델 없음")
+                break
+            if r.status_code == 400 and "thinking" in r.text.lower():
+                continue                               # 생각 설정 미지원 → 다음 설정으로
+            if r.status_code != 200:
+                try:
+                    msg = r.json().get("error", {}).get("message", "")
+                except Exception:
+                    msg = r.text[:200]
+                if r.status_code in (403, 429):
+                    hint = "키가 잘못됐거나 권한 없음" if r.status_code == 403 else "무료 사용 한도 초과 — 잠시 후 다시 시도"
+                    raise RuntimeError(f"Gemini 오류 {r.status_code} {hint}: {msg[:200]}")
+                errors.append(f"{model}: 오류 {r.status_code} {msg[:80]}")
+                break
+            data = r.json()
+            cand = (data.get("candidates") or [{}])[0]
+            text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", [])
+                           if not p.get("thought")).strip()
+            if text:
+                return text, model
+            errors.append(f"{model}: 빈 응답 ({cand.get('finishReason', '')})")
+            break
+    raise RuntimeError("Gemini 분석에 실패했습니다 → " + " / ".join(errors[-4:]) +
+                       ". 잠시 후 '재분석'을 눌러 보세요.")
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
