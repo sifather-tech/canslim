@@ -36,7 +36,8 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 ITEM_RE = re.compile(r'data="([^"]+)"')
 BARS = 600
 TIMEOUT = 6
-CACHE_DIR = Path(__file__).resolve().parent / "cache"
+HERE = Path(__file__).resolve().parent
+CACHE_DIR = HERE / "cache"
 
 BASE_COLS = ["name", "description", "close", "change", "market_cap_basic", "typespecs", "sector", "industry",
              "average_volume_30d_calc", "return_on_equity", "price_earnings_ttm", "price_book_fq"]
@@ -437,41 +438,93 @@ def fetch_flow(code: str):
     return out
 
 
+FIN_ERR = {}           # 재무표 실패 사유 (진단용)
+FIN_ROWS = ["매출액", "영업이익", "당기순이익", "영업이익률", "순이익률", "ROE", "부채비율", "당좌비율",
+            "유보율", "EPS", "PER", "BPS", "PBR", "주당배당금"]
+
+
+def _fmt_cell(x):
+    v = _num(x)
+    if not (isinstance(v, float) and not math.isnan(v)):
+        return "-"
+    return f"{v:,.0f}" if float(v).is_integer() else f"{v:,.2f}"
+
+
+def _fin_mobile(code, kind):
+    """네이버 모바일 증권 재무 JSON (kind: annual / quarter)."""
+    r = requests.get(f"https://m.stock.naver.com/api/stock/{code}/finance/{kind}", timeout=TIMEOUT,
+                     headers={**HEADERS, "Referer": f"https://m.stock.naver.com/domestic/stock/{code}/finance/{kind}"})
+    r.raise_for_status()
+    info = r.json()
+    info = info.get("financeInfo", info) if isinstance(info, dict) else {}
+    titles = info.get("trTitleList") or []
+    rows = info.get("rowList") or []
+    if not titles or not rows:
+        raise ValueError("빈 응답")
+    keys = [t.get("key") for t in titles]
+    heads = [str(t.get("title", t.get("key", ""))).rstrip(".") + ("(E)" if t.get("isConsensus") == "Y" else "")
+             for t in titles]
+    data = {}
+    for row in rows:
+        name = str(row.get("title", "")).strip()
+        cols = row.get("columns") or {}
+        data[name] = [_fmt_cell((cols.get(k) or {}).get("value")) for k in keys]
+    df = pd.DataFrame(data, index=heads).T
+    order = [r_ for r_ in FIN_ROWS if r_ in df.index] + [r_ for r_ in df.index if r_ not in FIN_ROWS]
+    df = df.loc[order]
+    df.index.name = "주요 항목"
+    return df
+
+
+def _fin_pc(code):
+    """네이버 PC 종목 메인 '기업실적분석' 표."""
+    r = requests.get(NAVER_MAIN, params={"code": code}, headers=HEADERS, timeout=TIMEOUT)
+    r.raise_for_status()
+    html = _decode(r)
+    m = re.search(r'<div class="section cop_analysis">(.*?)</table>', html, flags=re.S)
+    if not m:
+        raise ValueError("기업실적분석 표 없음")
+    block = m.group(1)
+    heads = [re.sub(r"<[^>]+>|\s+", "", h) for h in re.findall(r"<th[^>]*scope=\"col\"[^>]*>(.*?)</th>", block, flags=re.S)]
+    heads = [h for h in heads if re.match(r"20\d\d\.\d\d", h)]
+    data = {}
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", block, flags=re.S):
+        th = re.search(r"<th[^>]*>(.*?)</th>", tr, flags=re.S)
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.S)
+        if th and tds:
+            name = re.sub(r"<[^>]+>|\s+", "", th.group(1)).split("(")[0]
+            data[name] = [_fmt_cell(re.sub(r"<[^>]+>|\s+", "", t)) for t in tds]
+    if not data or not heads:
+        raise ValueError("표 내용 없음")
+    n = min(len(heads), min(len(v) for v in data.values()))
+    df = pd.DataFrame({k: v[:n] for k, v in data.items()}, index=heads[:n]).T
+    df.index.name = "주요 항목"
+    n_ann = 4 if n >= 10 else n // 2
+    return df.iloc[:, :n_ann], df.iloc[:, n_ann:]
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_financials(code: str):
-    """네이버 기업실적분석 표 → (연간 DataFrame, 분기 DataFrame) 또는 (None, None)."""
+    """네이버 재무 요약 → (연간 DataFrame, 분기 DataFrame) 또는 (None, None)."""
+    FIN_ERR.clear()
     try:
-        r = requests.get(NAVER_MAIN, params={"code": code}, headers=HEADERS, timeout=TIMEOUT)
-        r.raise_for_status()
-        for t in pd.read_html(io.StringIO(_decode(r))):
-            if not isinstance(t.columns, pd.MultiIndex):
-                continue
-            lv0 = [" ".join(map(str, c)) for c in t.columns]
-            if not any("연간" in c for c in lv0) or not any("분기" in c for c in lv0):
-                continue
-            labels = t.iloc[:, 0].astype(str).str.strip()
+        return _fin_mobile(code, "annual"), _fin_mobile(code, "quarter")
+    except Exception as e:
+        FIN_ERR["mobile"] = f"{type(e).__name__}: {str(e)[:120]}"
+    try:
+        return _fin_pc(code)
+    except Exception as e:
+        FIN_ERR["pc"] = f"{type(e).__name__}: {str(e)[:120]}"
+    raise RuntimeError(" / ".join(f"{k}: {v}" for k, v in FIN_ERR.items()))
 
-            def part(word):
-                idx = [i for i, c in enumerate(t.columns) if word in " ".join(map(str, c))]
-                heads = []
-                for i in idx:
-                    d = next((str(p) for p in t.columns[i] if re.search(r"20\d\d", str(p))), str(t.columns[i][-1]))
-                    heads.append(d.strip())
-                sub = t.iloc[:, idx].copy()
-                sub.columns = heads
-                sub.index = labels.values
-                sub.index.name = "주요 항목"
 
-                def fmt(x):
-                    v = _num(x)
-                    if not nz(v):
-                        return "-"
-                    return f"{v:,.0f}" if float(v).is_integer() else f"{v:,.2f}"
-                return sub.apply(lambda c: c.map(fmt))
-            return part("연간"), part("분기")
-    except Exception:
-        pass
-    return None, None
+def get_financials(code):
+    """실패는 캐시하지 않도록 감싼 버전."""
+    try:
+        return fetch_financials(code)
+    except Exception as e:
+        st.session_state["fin_err"] = str(e)
+        return None, None
 
 
 # ───────────────────────── 지표 계산 ─────────────────────────
@@ -1005,8 +1058,6 @@ def detail_body(row, f):
         c_.markdown(f"<div class='kpi'><div class='l'>{lab}</div><div class='v {'dn' if neg else ''}' "
                     f"style='font-size:1.05rem'>{val}</div></div>", unsafe_allow_html=True)
 
-    ai_section(row, f)
-
     st.markdown("#### 최근 120거래일 일봉 및 이동평균선 (5·20·50·150·200일)")
     t = st.columns([2, 2, 2, 4])
     show_log = t[0].toggle("LOG", value=False, key=f"log_{code}")
@@ -1059,20 +1110,73 @@ def detail_body(row, f):
 
     st.markdown("#### 간략 재무분석 (네이버 증권 기준, 단위: 억원·%·원)")
     with st.spinner("네이버 기업실적분석 불러오는 중..."):
-        ann, qtr = fetch_financials(code)
+        ann, qtr = get_financials(code)
     if ann is None:
-        st.info("네이버 재무표를 불러오지 못했습니다. (lxml 설치 여부 또는 네이버 접속 확인)")
+        st.info("네이버 재무표를 불러오지 못했습니다. 잠시 후 다시 열어 보세요.  \n"
+                f"사유: {st.session_state.get('fin_err', '알 수 없음')}")
     else:
         which = seg("기간", ["연간", "분기"], "연간", f"fin_{code}", label_visibility="collapsed")
         show_df((ann if which == "연간" else qtr).fillna("-"))
+
+    st.write("")
+    ai_section(row, f)
 
 
 # ───────────────────────── Gemini AI 분석 ─────────────────────────
 GEMINI_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-flash-lite-latest", "gemini-2.0-flash"]
 
 
+KEY_DIAG = []           # 키 파일 탐색 기록 (진단용)
+
+
+def _read_any(fp):
+    """메모장 저장 형식(UTF-8 / UTF-8 BOM / 유니코드(UTF-16) / ANSI)에 상관없이 읽기."""
+    raw = fp.read_bytes()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        txt = raw.decode("utf-16", errors="ignore")
+    elif raw.count(b"\x00") > len(raw) // 4:
+        txt = raw.decode("utf-16-le", errors="ignore")
+    else:
+        try:
+            txt = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            txt = raw.decode("cp949", errors="ignore")
+    return txt.replace("\x00", "")
+
+
+def _key_from_files():
+    """검색기 폴더 안의 키 파일을 직접 읽음 (.streamlit / streamlit 폴더, 확장자 상관없음)."""
+    KEY_DIAG.clear()
+    files = []
+    for d in (HERE / ".streamlit", HERE / "streamlit", HERE):
+        if d.is_dir():
+            for fp in sorted(d.iterdir()):
+                n = fp.name.lower()
+                if fp.is_file() and (n.startswith("secrets") or "gemini" in n or n.endswith(".toml")):
+                    files.append(fp)
+    if not files:
+        KEY_DIAG.append(f"키 파일 없음 (찾은 위치: {HERE})")
+    for fp in files:
+        try:
+            txt = _read_any(fp)
+        except Exception as e:
+            KEY_DIAG.append(f"{fp.parent.name}/{fp.name}: 읽기 실패 {type(e).__name__}")
+            continue
+        m = re.search(r"GEMINI_API_KEY\s*=\s*[\"'“”‘’]?\s*([A-Za-z0-9_\-]{20,})", txt) or \
+            re.search(r"\b(AIza[0-9A-Za-z_\-]{20,})", txt)
+        if m:
+            KEY_DIAG.append(f"{fp.parent.name}/{fp.name}: 키 찾음 ({m.group(1)[:6]}…)")
+            return m.group(1)
+        preview = re.sub(r"AIza[0-9A-Za-z_\-]+", "AIza…", txt.strip())[:40]
+        KEY_DIAG.append(f"{fp.parent.name}/{fp.name}: 키 형식 아님 (내용 앞부분: '{preview}')")
+    return ""
+
+
 def gemini_key():
     k = (st.session_state.get("gemini_key_input") or "").strip()
+    if k:
+        return k
+    k = _key_from_files()
     if k:
         return k
     try:
@@ -1252,7 +1356,7 @@ VCP 응축 {'충족' if row['VCP'] else '미충족'} · 장기 정배열 {'충�
 def run_ai(row, f):
     code = row["코드"]
     t0 = dt.datetime.now()
-    ann, qtr = fetch_financials(code)
+    ann, qtr = get_financials(code)
     news = fetch_news(code)
     p = st.session_state["cs_px"].get(code, {})
     alt = None
@@ -1275,7 +1379,7 @@ def ai_section(row, f):
     has_key = bool(gemini_key())
     with st.container(border=True):
         h1, h2, h3 = st.columns([7, 1.5, 1.5])
-        h1.markdown("#### Gemini 자동 종목 상세 분석")
+        h1.markdown("#### Gemini AI 종목 상세 분석")
         info = store.get(code)
         cap = h1.empty()
 
@@ -1283,14 +1387,19 @@ def ai_section(row, f):
             cap.caption("객관적 팩트 기반 · 매매 추천 배제" +
                         (f" · {i['at']} KST · {i['secs']:.1f}초 · {i['model']}" if i else ""))
         show_cap(info)
-        again = h3.button("🔄 재분석", key=f"ai_re_{code}", use_container_width=True, disabled=not has_key)
+        again = h3.button("🔄 재분석" if info else "🤖 분석하기", key=f"ai_re_{code}", type="primary",
+                          use_container_width=True, disabled=not has_key)
         copy_box = h2.toggle("복사", key=f"ai_cp_{code}", disabled=info is None)
 
         if not has_key:
-            st.info("Gemini API 키를 설정하면 종목을 열 때마다 자동으로 분석합니다. "
-                    "(왼쪽 'Gemini AI 분석 설정' 또는 Secrets의 GEMINI_API_KEY)")
+            st.info("Gemini API 키를 설정하면 분석하기 버튼으로 AI 분석을 쓸 수 있습니다. "
+                    "(왼쪽 'Gemini AI 분석 설정' 또는 Secrets의 GEMINI_API_KEY)  \n"
+                    "키 파일 확인 결과: " + (" / ".join(KEY_DIAG) or "-"))
             return
-        if again or info is None:                     # 처음 열 때 자동 실행
+        if not again and info is None:                # 버튼을 눌렀을 때만 분석
+            st.caption("**🤖 분석하기**를 누르면 10~30초 뒤 핵심 모멘텀 · CAN SLIM · SWOT · 재무 · 기술적 분석이 나옵니다.")
+            return
+        if again:
             with st.spinner(f"{row['종목명']}({code}) 핵심 모멘텀 · CAN SLIM · SWOT · 네이버 재무분석 · "
                             "기술적 구조 실시간 분석 중..."):
                 try:
@@ -1676,8 +1785,8 @@ with tab3:
         if ss.get("cs_failed"):
             st.markdown("**일봉 조회 실패**: " + ", ".join(ss["cs_failed"][:100]))
 
-    st.markdown("**수급(I) 조회 테스트** — 삼성전자(005930)로 네이버 외국인·기관 데이터를 직접 받아 봅니다.")
-    if st.button("수급 조회 테스트"):
+    st.markdown("**데이터 연결 테스트** — 삼성전자(005930)로 네이버 재무·수급과 Gemini 키를 확인합니다.")
+    if st.button("데이터 연결 테스트"):
         FLOW_ERR.clear()
         res_m, res_p = None, None
         try:
@@ -1700,7 +1809,17 @@ with tab3:
         if cache_file.exists():
             cache_file.unlink()
         out = fetch_flow("005930")
-        st.code(f"모바일 JSON: {res_m if isinstance(res_m, str) else f'{res_m}일치 수신'}\n"
+        try:
+            fa, fq = fetch_financials.__wrapped__("005930") if hasattr(fetch_financials, "__wrapped__") \
+                else fetch_financials("005930")
+            fin_txt = f"연간 {fa.shape[1]}기 · 분기 {fq.shape[1]}기 수신"
+        except Exception as e:
+            fin_txt = f"실패 — {str(e)[:200]}"
+        key_src = ("화면 입력" if (st.session_state.get("gemini_key_input") or "").strip()
+                   else "키 파일" if _key_from_files() else "Secrets/환경변수" if gemini_key() else "없음")
+        st.code(f"네이버 재무 : {fin_txt}\n"
+                f"Gemini 키  : {key_src}  ({' / '.join(KEY_DIAG) or '-'})\n"
+                f"모바일 JSON: {res_m if isinstance(res_m, str) else f'{res_m}일치 수신'}\n"
                 f"PC 페이지 : {res_p}\n"
                 f"lxml      : {lx}\n"
                 f"최종 결과  : {out}\n"
